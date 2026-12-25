@@ -77,16 +77,6 @@ class DownloadStack(Stack):
             billing_mode=dynamodb.BillingMode.PAY_PER_REQUEST,
             removal_policy=RemovalPolicy.RETAIN,
         )
-        dynamodb.Table(
-            self,
-            "SearchBackoff",
-            table_name="gsbcache-search-backoff",
-            partition_key=dynamodb.Attribute(
-                name="name", type=dynamodb.AttributeType.STRING
-            ),
-            billing_mode=dynamodb.BillingMode.PAY_PER_REQUEST,
-            removal_policy=RemovalPolicy.RETAIN,
-        )
         updater = function(
             self,
             "Download",
@@ -105,6 +95,13 @@ class DownloadStack(Stack):
         bucket.grant_read_write(updater)
         secret.grant_read(updater)
         state.grant_read_write_data(updater)
+        updater.add_to_role_policy(iam.PolicyStatement(
+            actions=["lambda:GetFunction", "lambda:GetFunctionConfiguration", "lambda:UpdateFunctionCode"],
+            resources=[
+                f"arn:{self.partition}:lambda:{region}:{self.account}:function:gsbcache-search"
+                for region in ("us-east-1", "us-east-2", "us-west-2")
+            ],
+        ))
         schedule_state = CfnParameter(
             self, "ScheduleState",
             type="String",
@@ -128,7 +125,6 @@ class SearchStack(Stack):
         self, scope: Construct, construct_id: str, *, abbreviation: str, **kwargs
     ) -> None:
         super().__init__(scope, construct_id, **kwargs)
-        bucket_name = f"gsbcache-{self.account}-use2"
         search = function(
             self,
             "Search",
@@ -136,29 +132,7 @@ class SearchStack(Stack):
             abbreviation,
             timeout=Duration.seconds(30),
             memory_size=1024,
-            ephemeral_storage_size=Size.gibibytes(10),
-            environment={
-                "BUCKET": bucket_name,
-                "SECRET": "gsbcache",
-                "BACKOFF_TABLE": "gsbcache-search-backoff",
-            },
         )
-        search.add_to_role_policy(iam.PolicyStatement(
-            actions=["s3:GetObject"],
-            resources=[f"arn:{self.partition}:s3:::{bucket_name}/*"],
-        ))
-        search.add_to_role_policy(iam.PolicyStatement(
-            actions=["secretsmanager:GetSecretValue"],
-            resources=[
-                f"arn:{self.partition}:secretsmanager:us-east-2:{self.account}:secret:gsbcache-??????"
-            ],
-        ))
-        search.add_to_role_policy(iam.PolicyStatement(
-            actions=["dynamodb:GetItem", "dynamodb:UpdateItem", "dynamodb:DeleteItem"],
-            resources=[
-                f"arn:{self.partition}:dynamodb:us-east-2:{self.account}:table/gsbcache-search-backoff"
-            ],
-        ))
         for name in ("agent", "beta"):
             account = ssm.StringParameter.value_for_string_parameter(
                 self, f"/account/{name}"
@@ -235,6 +209,10 @@ class AutomationStack(Stack):
             resources=[
                 f"arn:{self.partition}:iam::{self.account}:role/cdk-lukach-*-role-{self.account}-*"
             ],
+        ))
+        deploy_role.add_to_policy(iam.PolicyStatement(
+            actions=["lambda:InvokeFunction"],
+            resources=[f"arn:{self.partition}:lambda:us-east-2:{self.account}:function:gsbcache-download"],
         ))
         CfnOutput(self, "GitHubRoleArn", value=deploy_role.role_arn)
 from datetime import UTC, datetime

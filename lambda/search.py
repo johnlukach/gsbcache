@@ -1,50 +1,106 @@
-import base64
 import hashlib
 import ipaddress
 import logging
-import os
 import re
+import socket
 import time
-import urllib.error
-from decimal import Decimal
+from datetime import UTC, datetime
 from functools import lru_cache
+from pathlib import Path
+from urllib.parse import quote_from_bytes, unquote_to_bytes, urlsplit
 
-import boto3
 import duckdb
-from botocore.exceptions import BotoCoreError, ClientError
 
-from common import DB_KEY, DB_PATH, LISTS, duration, google_request, retry_delay
+from common import DB_KEY, LISTS
 
 
 log = logging.getLogger(__name__)
 log.setLevel(logging.INFO)
-_etag = None
-_cache = {}
-_valid_threats = {"MALWARE", "SOCIAL_ENGINEERING", "UNWANTED_SOFTWARE", "POTENTIALLY_HARMFUL_APPLICATION"}
-_valid_attributes = {"CANARY", "FRAME_ONLY"}
 
 
-def normalize_domain(value):
-    if not isinstance(value, str) or not value:
-        raise ValueError("Domain must be a non-empty string")
-    if any(c in value for c in "/\\:@?#% \t\r\n"):
-        raise ValueError("Expected a domain, not a URL")
-    domain = re.sub(r"\.+", ".", value.strip(".")).lower()
+def unescape(value):
+    value = value.encode("utf-8")
+    while True:
+        decoded = unquote_to_bytes(value)
+        if decoded == value:
+            return value
+        value = decoded
+
+
+def escape(value):
+    safe = "".join(chr(c) for c in range(33, 127) if chr(c) not in "#%")
+    return quote_from_bytes(value, safe=safe)
+
+
+def normalize_host(host):
+    host = re.sub(r"\.+", ".", host.strip(".")).lower()
     try:
-        domain = ".".join(label.encode("idna").decode("ascii") for label in domain.split("."))
+        address = ipaddress.IPv6Address(host)
+    except ValueError:
+        address = None
+    if address is not None:
+        if address.scope_id is not None:
+            raise ValueError("IPv6 scope identifiers are not supported")
+        mapped = address.ipv4_mapped
+        if mapped is None and address in ipaddress.IPv6Network("64:ff9b::/96"):
+            mapped = ipaddress.IPv4Address(int(address) & 0xFFFFFFFF)
+        return (str(mapped) if mapped is not None else f"[{address.compressed}]"), True
+
+    if re.fullmatch(r"[0-9a-fx.]+", host):
+        try:
+            return socket.inet_ntoa(socket.inet_aton(host)), True
+        except OSError as error:
+            if re.fullmatch(r"[0-9.]+", host):
+                raise ValueError("Invalid IPv4 address") from error
+
+    if any(character in host for character in "/\\?@:"):
+        raise ValueError("Invalid hostname")
+    try:
+        domain = ".".join(label.encode("idna").decode("ascii") for label in host.split("."))
     except UnicodeError as error:
         raise ValueError("Invalid internationalized domain") from error
-    labels = domain.split(".")
-    if len(domain) > 253 or any(
-        not re.fullmatch(r"[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?", label)
-        for label in labels
-    ):
+    if not domain or len(domain) > 253 or any(not label for label in domain.split(".")):
         raise ValueError("Invalid domain")
+    return escape(domain.encode("ascii")), False
+
+
+def normalize_target(value):
+    if not isinstance(value, str) or not value:
+        raise ValueError("Target must be a non-empty string")
+    value = value.strip().replace("\t", "").replace("\r", "").replace("\n", "")
+    if "://" not in value:
+        try:
+            address = ipaddress.IPv6Address(value)
+        except ValueError:
+            value = "http://" + value
+        else:
+            value = f"http://[{address}]"
+    parts = urlsplit(value)
+    if parts.scheme.lower() not in ("http", "https") or not parts.hostname or "\\" in parts.netloc:
+        raise ValueError("Expected a domain, IP address, or HTTP(S) URL")
+    _ = parts.port
     try:
-        ipaddress.ip_address(domain)
-    except ValueError:
-        return domain
-    raise ValueError("IP addresses are not supported")
+        host = unescape(parts.hostname).decode("utf-8")
+    except UnicodeError as error:
+        raise ValueError("Invalid hostname encoding") from error
+    host, is_ip = normalize_host(host)
+
+    path = unescape(parts.path or "/")
+    trailing = path.endswith((b"/.", b"/..", b"/"))
+    components = []
+    for component in path.split(b"/"):
+        if component == b"..":
+            if components:
+                components.pop()
+        elif component and component != b".":
+            components.append(component)
+    path = b"/" + b"/".join(components)
+    if components and trailing:
+        path += b"/"
+    path = escape(path)
+    query = escape(unescape(parts.query))
+    has_query = "?" in value.split("#", 1)[0]
+    return host, is_ip, path, query, has_query
 
 
 @lru_cache(maxsize=1)
@@ -91,132 +147,72 @@ def host_expressions(domain, psl):
     return [host + "/" for host in sorted(hosts)]
 
 
+def url_expressions(target, psl):
+    host, is_ip, path, query, has_query = normalize_target(target)
+    hosts = [host] if is_ip else [value[:-1] for value in host_expressions(host, psl)]
+    paths = {path}
+    if has_query:
+        paths.add(path + "?" + query)
+    prefixes = 0
+    for index, character in enumerate(path):
+        if character == "/":
+            paths.add(path[:index + 1])
+            prefixes += 1
+            if prefixes == 4:
+                break
+    return [host + path for host in hosts for path in paths]
+
+
 def open_database():
-    global _etag
-    s3 = boto3.client("s3", region_name="us-east-2")
-    etag = s3.head_object(Bucket=os.environ["BUCKET"], Key=DB_KEY)["ETag"]
-    if etag != _etag or not os.path.exists(DB_PATH):
-        temporary = DB_PATH + ".download"
-        s3.download_file(os.environ["BUCKET"], DB_KEY, temporary)
-        os.replace(temporary, DB_PATH)
-        _etag = etag
-    return duckdb.connect(DB_PATH, read_only=True)
+    return duckdb.connect(str(Path(__file__).with_name(DB_KEY)), read_only=True)
 
 
-def valid_details(item):
-    return [
-        detail for detail in item.get("fullHashDetails", [])
-        if detail.get("threatType") in _valid_threats
-        and all(attr in _valid_attributes for attr in detail.get("attributes", []))
-    ]
-
-
-def request_hashes(batch):
-    table = boto3.resource("dynamodb", region_name="us-east-2").Table(os.environ["BACKOFF_TABLE"])
-    item = table.get_item(Key={"name": "google"}, ConsistentRead=True).get("Item", {})
-    now = time.time()
-    if float(item.get("until", 0)) > now:
-        raise ValueError("Google lookup backoff is active")
-    try:
-        response = google_request(
-            "hashes:search",
-            [("hashPrefixes", base64.urlsafe_b64encode(prefix).decode().rstrip("=")) for prefix in batch],
-            timeout=15,
-        )
-    except (urllib.error.URLError, OSError) as error:
-        failures = int(item.get("failures", 0)) + 1
-        until = Decimal(str(time.time() + retry_delay(error, failures)))
-        try:
-            table.update_item(
-                Key={"name": "google"},
-                UpdateExpression="SET #until = :until, failures = :failures",
-                ConditionExpression="attribute_not_exists(#until) OR #until < :until",
-                ExpressionAttributeNames={"#until": "until"},
-                ExpressionAttributeValues={":until": until, ":failures": failures},
-            )
-        except ClientError as conflict:
-            if conflict.response["Error"]["Code"] != "ConditionalCheckFailedException":
-                raise
-        raise
-    if item:
-        try:
-            table.delete_item(
-                Key={"name": "google"},
-                ConditionExpression="#until <= :started",
-                ExpressionAttributeNames={"#until": "until"},
-                ExpressionAttributeValues={":started": Decimal(str(now))},
-            )
-        except ClientError as conflict:
-            if conflict.response["Error"]["Code"] != "ConditionalCheckFailedException":
-                raise
-    return response
-
-
-def confirm(prefixes):
-    now = time.time()
-    missing = [prefix for prefix in prefixes if prefix not in _cache or _cache[prefix][0] <= now]
-    for start in range(0, len(missing), 30):
-        batch = missing[start:start + 30]
-        response = request_hashes(batch)
-        expires = time.time() + duration(response.get("cacheDuration", "0s"))
-        matched = {prefix: {} for prefix in batch}
-        for item in response.get("fullHashes", []):
-            full = base64.b64decode(item["fullHash"], validate=True)
-            if len(full) != 32 or full[:4] not in matched:
-                raise ValueError("Invalid full hash response")
-            details = valid_details(item)
-            if details:
-                matched[full[:4]][full] = details
-        for prefix in batch:
-            _cache[prefix] = (expires, matched[prefix])
-    return {prefix: _cache[prefix][1] for prefix in prefixes}
-
-
-def lookup(domain, db, psl):
-    normalized = normalize_domain(domain)
-    hashes = [hashlib.sha256(expression.encode()).digest() for expression in host_expressions(normalized, psl)]
+def lookup(target, db, psl):
+    hashes = [hashlib.sha256(expression.encode()).digest() for expression in url_expressions(target, psl)]
     prefixes = sorted({value[:4] for value in hashes})
     placeholders = ",".join("?" for _ in prefixes)
-    found = {row[0] for row in db.execute(
-        f"SELECT DISTINCT prefix FROM prefixes WHERE prefix IN ({placeholders})", prefixes
-    ).fetchall()}
-    if not found:
-        return {"domain": domain, "status": "no_match"}
-    confirmed = confirm(sorted(found))
-    threats = [
-        detail for value in hashes
-        for detail in confirmed.get(value[:4], {}).get(value, [])
-    ]
-    return {"domain": domain, "status": "unsafe" if threats else "no_match", "threats": threats}
+    found = db.execute(
+        f"SELECT 1 FROM prefixes WHERE prefix IN ({placeholders}) LIMIT 1", prefixes
+    ).fetchone()
+    return {"target": target, "status": "possible_match" if found else "no_match"}
 
 
 def handler(event, context):
     if not isinstance(event, dict):
         raise ValueError("Expected a JSON object")
-    domains = event.get("domains")
-    if domains is None and "domain" in event:
-        domains = [event["domain"]]
-    if not isinstance(domains, list) or not 1 <= len(domains) <= 100:
-        raise ValueError("Provide domain or a list of 1 to 100 domains")
+    targets = event.get("targets")
+    if targets is None and "target" in event:
+        targets = [event["target"]]
+    if not isinstance(targets, list) or not 1 <= len(targets) <= 100:
+        raise ValueError("Provide target or a list of 1 to 100 targets")
     try:
         db = open_database()
         try:
             rows = db.execute("SELECT name, updated, complete FROM lists").fetchall()
             updated = {name: timestamp for name, timestamp, complete in rows if complete}
-            if any(name not in updated or time.time() - updated[name] >= 1800 for name in LISTS):
-                raise ValueError("Database is incomplete or older than 30 minutes")
+            if any(name not in updated for name in LISTS):
+                raise ValueError("Database is incomplete")
+            oldest = min(updated[name] for name in LISTS)
             row = db.execute("SELECT value FROM settings WHERE name='psl'").fetchone()
             if not row:
                 raise ValueError("Public Suffix List is unavailable")
             results = []
-            for domain in domains:
+            for target in targets:
                 try:
-                    results.append(lookup(domain, db, row[0]))
+                    results.append(lookup(target, db, row[0]))
                 except ValueError as error:
-                    results.append({"domain": domain, "status": "unknown", "reason": str(error)})
-            return {"results": results, "database_updated": min(updated[name] for name in LISTS)}
+                    results.append({"target": target, "status": "unknown", "reason": str(error)})
+            response = {
+                "results": results,
+                "database_dated": datetime.fromtimestamp(oldest, UTC).isoformat(
+                    timespec="seconds"
+                ).replace("+00:00", "Z"),
+            }
+            if time.time() - oldest >= 1800:
+                response["warning"] = "Database is at least 30 minutes old"
+            return response
         finally:
             db.close()
-    except (BotoCoreError, ClientError, OSError, urllib.error.URLError, duckdb.Error, ValueError) as error:
+    except (OSError, duckdb.Error, ValueError) as error:
         log.error("Lookup unavailable: %s", error)
-        return {"results": [{"domain": domain, "status": "unknown", "reason": "Lookup unavailable"} for domain in domains]}
+        return {"results": [{"target": target, "status": "unknown", "reason": "Lookup unavailable"} for target in targets]}

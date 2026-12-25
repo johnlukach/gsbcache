@@ -28,3 +28,10 @@ jobs:
       - run: python -m pip install -r requirements.txt -r requirements-dev.txt
       - run: python -m pytest -q
       - run: cdk deploy --all --require-approval never
+      - name: Bundle the current database into regional searches
+        run: |
+          result=$(aws lambda invoke --region us-east-2 --function-name gsbcache-download \
+            --cli-binary-format raw-in-base64-out --payload '{"publish":true}' \
+            --cli-read-timeout 900 publication.json --query FunctionError --output text)
+          cat publication.json
+          test "$result" = None

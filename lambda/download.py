@@ -1,26 +1,78 @@
 import base64
 import hashlib
+import logging
 import os
 import time
 import urllib.error
 import urllib.request
 from decimal import Decimal
+from pathlib import Path
+from zipfile import ZIP_DEFLATED, ZipFile, ZipInfo
 
 import boto3
 import duckdb
-from botocore.exceptions import ClientError
+from botocore.exceptions import BotoCoreError, ClientError
 
 from common import DB_KEY, DB_PATH, LISTS, api_key, decode_rice, duration, google_request, retry_delay
 
 DATA_DIR = "/tmp"
+WORKING_DB_KEY = "working.duckdb"
+REGIONS = ("us-east-1", "us-east-2", "us-west-2")
+
+
+def publish_searches(s3):
+    database = Path(DATA_DIR) / "published.duckdb"
+    s3.download_file(os.environ["BUCKET"], DB_KEY, str(database))
+    with duckdb.connect(str(database), read_only=True) as db:
+        complete = {name for name, ready in db.execute("SELECT name, complete FROM lists").fetchall() if ready}
+        if any(name not in complete for name in LISTS):
+            raise ValueError("Cannot package an incomplete database")
+        if not db.execute("SELECT value FROM settings WHERE name='psl'").fetchone():
+            raise ValueError("Cannot package a database without the Public Suffix List")
+    package = Path(DATA_DIR) / "search.zip"
+    with ZipFile(package, "w") as archive:
+        for name, source in (
+            ("search.py", Path(__file__).with_name("search.py")),
+            ("common.py", Path(__file__).with_name("common.py")),
+            (DB_KEY, database),
+        ):
+            archive.writestr(ZipInfo(name), source.read_bytes(), compress_type=ZIP_DEFLATED)
+    code = package.read_bytes()
+    if len(code) > 50 * 1024 * 1024:
+        raise ValueError("Search package exceeds Lambda's 50 MiB direct-upload limit")
+    expected = base64.b64encode(hashlib.sha256(code).digest()).decode("ascii")
+    failures = []
+    for region in REGIONS:
+        try:
+            client = boto3.client("lambda", region_name=region)
+            waiter = client.get_waiter("function_updated_v2")
+            configuration = client.get_function_configuration(FunctionName="gsbcache-search")
+            if configuration.get("LastUpdateStatus") == "InProgress":
+                waiter.wait(FunctionName="gsbcache-search", WaiterConfig={"Delay": 1, "MaxAttempts": 30})
+                configuration = client.get_function_configuration(FunctionName="gsbcache-search")
+            if configuration.get("CodeSha256") == expected and configuration.get("LastUpdateStatus") == "Successful":
+                continue
+            client.update_function_code(FunctionName="gsbcache-search", ZipFile=code)
+            waiter.wait(FunctionName="gsbcache-search", WaiterConfig={"Delay": 1, "MaxAttempts": 30})
+            configuration = client.get_function_configuration(FunctionName="gsbcache-search")
+            if configuration.get("LastUpdateStatus") != "Successful" or configuration.get("CodeSha256") != expected:
+                raise RuntimeError(f"Search package verification failed in {region}")
+        except (BotoCoreError, ClientError, RuntimeError):
+            logging.exception("Search package publication failed in %s", region)
+            failures.append(region)
+    if failures:
+        raise RuntimeError(f"Search package publication failed in {', '.join(failures)}")
 
 
 def load_database(s3):
-    try:
-        s3.download_file(os.environ["BUCKET"], DB_KEY, DB_PATH)
-    except ClientError as error:
-        if error.response["Error"]["Code"] not in ("404", "NoSuchKey", "NotFound"):
-            raise
+    for key in (WORKING_DB_KEY, DB_KEY):
+        try:
+            s3.download_file(os.environ["BUCKET"], key, DB_PATH)
+            break
+        except ClientError as error:
+            if error.response["Error"]["Code"] not in ("404", "NoSuchKey", "NotFound"):
+                raise
+    else:
         if os.path.exists(DB_PATH):
             os.remove(DB_PATH)
     db = duckdb.connect(DB_PATH)
@@ -115,13 +167,20 @@ def apply_list(db, item):
 def handler(event, context):
     s3 = boto3.client("s3", region_name="us-east-2")
     table = boto3.resource("dynamodb", region_name="us-east-2").Table(os.environ["STATE_TABLE"])
+    if isinstance(event, dict) and event.get("publish") is True:
+        table.put_item(Item={"name": "publication"})
+        publish_searches(s3)
+        table.delete_item(Key={"name": "publication"})
+        return {"status": "ok"}
     db = None
+    pending_publication = False
     try:
         while context.get_remaining_time_in_millis() > 120000:
             state = {
                 item["name"]: item
                 for item in table.scan(ConsistentRead=True)["Items"]
             }
+            pending_publication = pending_publication or "publication" in state
             now = time.time()
             if float(state.get("backoff", {}).get("until", 0)) > now:
                 break
@@ -172,8 +231,17 @@ def handler(event, context):
                         )
                     raise
                 db.execute("CHECKPOINT")
+                complete = {
+                    name for name, ready in db.execute("SELECT name, complete FROM lists").fetchall()
+                    if ready
+                }
                 db.close()
-                s3.upload_file(DB_PATH, os.environ["BUCKET"], DB_KEY)
+                db = None
+                s3.upload_file(DB_PATH, os.environ["BUCKET"], WORKING_DB_KEY)
+                if all(name in complete for name in LISTS):
+                    table.put_item(Item={"name": "publication"})
+                    pending_publication = True
+                    s3.upload_file(DB_PATH, os.environ["BUCKET"], DB_KEY)
                 db = duckdb.connect(DB_PATH)
                 for name in due:
                     table.update_item(
@@ -194,6 +262,9 @@ def handler(event, context):
                 table.put_item(Item={"name": "backoff", "count": count,
                                      "until": Decimal(str(time.time() + delay))})
                 raise
+        if pending_publication:
+            publish_searches(s3)
+            table.delete_item(Key={"name": "publication"})
         return {"status": "ok"}
     finally:
         if db is not None:

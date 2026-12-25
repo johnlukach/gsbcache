@@ -12,6 +12,18 @@ def test_download_resources_and_disabled_schedule():
     template.has_resource_properties("AWS::Events::Rule", {"State": {"Ref": "ScheduleState"}})
     template.has_resource_properties("AWS::SecretsManager::Secret", {"Name": "gsbcache"})
     template.has_resource_properties("AWS::Lambda::Function", {"FunctionName": "gsbcache-download"})
+    template.resource_count_is("AWS::DynamoDB::Table", 1)
+    template.has_resource_properties("AWS::IAM::Policy", {
+        "PolicyDocument": {"Statement": assertions.Match.array_with([
+            assertions.Match.object_like({
+                "Action": ["lambda:GetFunction", "lambda:GetFunctionConfiguration", "lambda:UpdateFunctionCode"],
+                "Resource": [
+                    f"arn:aws:lambda:{region}:123456789012:function:gsbcache-search"
+                    for region in ("us-east-1", "us-east-2", "us-west-2")
+                ],
+            })
+        ])}
+    })
 
 
 def test_regional_direct_invoke_permissions():
@@ -21,6 +33,13 @@ def test_regional_direct_invoke_permissions():
     template = assertions.Template.from_stack(stack)
     template.has_resource_properties("AWS::Lambda::Function", {"FunctionName": "gsbcache-search"})
     template.resource_count_is("AWS::Lambda::Permission", 2)
+    functions = template.find_resources("AWS::Lambda::Function")
+    search = next(resource for resource in functions.values()
+                  if resource["Properties"].get("FunctionName") == "gsbcache-search")
+    assert "Environment" not in search["Properties"]
+    policies = template.find_resources("AWS::IAM::Policy")
+    assert not any(resource["Properties"]["PolicyName"].startswith("SearchServiceRole")
+                   for resource in policies.values())
 
 
 def test_automation_uses_immutable_repository_identity():
