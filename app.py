@@ -1,73 +1,46 @@
 #!/usr/bin/env python3
 import os
 
+os.environ.setdefault("JSII_RUNTIME_PACKAGE_CACHE_ROOT", os.path.expanduser("~/.jsii-package-cache"))
+
 import aws_cdk as cdk
 
-from lunker.lunker_database import LunkerDatabase
-from lunker.lunker_permutation import LunkerPermutation
-from lunker.lunker_stackuse1 import LunkerStackUse1
-from lunker.lunker_stackuse2 import LunkerStackUse2
-from lunker.lunker_stackusw2 import LunkerStackUsw2
+from gsbcache.gsbcache_stack import AutomationStack, DownloadStack, SearchStack
+
 
 app = cdk.App()
+account = os.environ.get("CDK_DEFAULT_ACCOUNT")
+search_stacks = []
+for region, abbreviation in (
+    ("us-east-1", "use1"),
+    ("us-east-2", "use2"),
+    ("us-west-2", "usw2"),
+):
+    search_stacks.append(SearchStack(
+        app,
+        f"GsbSearch{abbreviation.upper()}",
+        abbreviation=abbreviation,
+        env=cdk.Environment(account=account, region=region),
+        synthesizer=cdk.DefaultStackSynthesizer(qualifier="lukach"),
+    ))
 
-LunkerDatabase(
-    app, 'LunkerDatabase',
-    env = cdk.Environment(
-        account = os.getenv('CDK_DEFAULT_ACCOUNT'),
-        region = 'us-east-2'
-    ),
-    synthesizer = cdk.DefaultStackSynthesizer(
-        qualifier = 'lukach'
-    )
+download = DownloadStack(
+    app,
+    "GsbDownload",
+    env=cdk.Environment(account=account, region="us-east-2"),
+    synthesizer=cdk.DefaultStackSynthesizer(qualifier="lukach"),
+)
+for search_stack in search_stacks:
+    search_stack.add_dependency(download)
+
+AutomationStack(
+    app,
+    "GsbAutomation",
+    env=cdk.Environment(account=account, region="us-east-2"),
+    synthesizer=cdk.DefaultStackSynthesizer(qualifier="lukach"),
 )
 
-LunkerPermutation(
-    app, 'LunkerPermutation',
-    env = cdk.Environment(
-        account = os.getenv('CDK_DEFAULT_ACCOUNT'),
-        region = 'us-east-2'
-    ),
-    synthesizer = cdk.DefaultStackSynthesizer(
-        qualifier = 'lukach'
-    )
-)
-
-LunkerStackUse1(
-    app, 'LunkerStackUse1',
-    env = cdk.Environment(
-        account = os.getenv('CDK_DEFAULT_ACCOUNT'),
-        region = 'us-east-1'
-    ),
-    synthesizer = cdk.DefaultStackSynthesizer(
-        qualifier = 'lukach'
-    )
-)
-
-LunkerStackUse2(
-    app, 'LunkerStackUse2',
-    env = cdk.Environment(
-        account = os.getenv('CDK_DEFAULT_ACCOUNT'),
-        region = 'us-east-2'
-    ),
-    synthesizer = cdk.DefaultStackSynthesizer(
-        qualifier = 'lukach'
-    )
-)
-
-LunkerStackUsw2(
-    app, 'LunkerStackUsw2',
-    env = cdk.Environment(
-        account = os.getenv('CDK_DEFAULT_ACCOUNT'),
-        region = 'us-west-2'
-    ),
-    synthesizer = cdk.DefaultStackSynthesizer(
-        qualifier = 'lukach'
-    )
-)
-
-cdk.Tags.of(app).add('Alias','lunker')
-cdk.Tags.of(app).add('GitHub','https://github.com/jblukach/lunker')
-cdk.Tags.of(app).add('Org','lukach.io')
-
+cdk.Tags.of(app).add("Alias", "gsbcache")
+cdk.Tags.of(app).add("GitHub", "https://github.com/johnlukach/gsbcache")
+cdk.Tags.of(app).add("Org", "lukach.io")
 app.synth()
