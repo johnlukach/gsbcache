@@ -13,17 +13,24 @@ def test_download_resources_and_disabled_schedule():
     template.has_resource_properties("AWS::SecretsManager::Secret", {"Name": "gsbcache"})
     template.has_resource_properties("AWS::Lambda::Function", {"FunctionName": "gsbcache-download"})
     template.resource_count_is("AWS::DynamoDB::Table", 1)
-    template.has_resource_properties("AWS::IAM::Policy", {
-        "PolicyDocument": {"Statement": assertions.Match.array_with([
-            assertions.Match.object_like({
-                "Action": ["lambda:GetFunction", "lambda:GetFunctionConfiguration", "lambda:UpdateFunctionCode"],
-                "Resource": [
-                    f"arn:aws:lambda:{region}:123456789012:function:gsbcache-search"
-                    for region in ("us-east-1", "us-east-2", "us-west-2")
-                ],
-            })
-        ])}
-    })
+    policies = template.find_resources("AWS::IAM::Policy")
+    download_policy = next(resource for resource in policies.values()
+                           if resource["Properties"]["PolicyName"].startswith("DownloadServiceRole"))
+    statements = download_policy["Properties"]["PolicyDocument"]["Statement"]
+    updater_statement = next(statement for statement in statements
+                             if statement["Action"] == [
+                                 "lambda:GetFunction",
+                                 "lambda:GetFunctionConfiguration",
+                                 "lambda:UpdateFunctionCode",
+                             ])
+    assert updater_statement["Resource"] == [
+        {"Fn::Join": ["", [
+            "arn:",
+            {"Ref": "AWS::Partition"},
+            f":lambda:{region}:123456789012:function:gsbcache-search",
+        ]]}
+        for region in ("us-east-1", "us-east-2", "us-west-2")
+    ]
 
 
 def test_regional_direct_invoke_permissions():
