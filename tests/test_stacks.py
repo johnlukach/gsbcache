@@ -4,6 +4,41 @@ from aws_cdk import assertions
 from gsbcache.gsbcache_stack import AutomationStack, DownloadStack, SearchStack
 
 
+def test_functions_use_python315_arm64_stacksets_layer():
+    app = cdk.App()
+    stacks = [
+        (DownloadStack(app, "Download", env=cdk.Environment(account="123456789012", region="us-east-2")),
+         "download", "use2"),
+        *[
+            (SearchStack(app, f"Search{abbreviation}", abbreviation=abbreviation,
+                         env=cdk.Environment(account="123456789012", region=region)),
+             "search", abbreviation)
+            for region, abbreviation in (
+                ("us-east-1", "use1"),
+                ("us-east-2", "use2"),
+                ("us-west-2", "usw2"),
+            )
+        ],
+    ]
+    for stack, name, abbreviation in stacks:
+        template = assertions.Template.from_stack(stack)
+        layer_id = next(iter(template.find_resources("AWS::Lambda::LayerVersion")))
+        template.has_resource_properties("AWS::Lambda::Function", {
+            "FunctionName": f"gsbcache-{name}",
+            "Runtime": "python3.15",
+            "Architectures": ["arm64"],
+            "Layers": [{"Ref": layer_id}],
+        })
+        template.has_resource_properties("AWS::Lambda::LayerVersion", {
+            "Content": {
+                "S3Bucket": f"packages-{abbreviation}-lukach-io",
+                "S3Key": "python3.15/duckdb.zip",
+            },
+            "CompatibleRuntimes": ["python3.15"],
+            "CompatibleArchitectures": ["arm64"],
+        })
+
+
 def test_download_resources_and_disabled_schedule():
     app = cdk.App()
     stack = DownloadStack(app, "Download", env=cdk.Environment(account="123456789012", region="us-east-2"))

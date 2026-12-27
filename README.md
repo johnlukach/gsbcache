@@ -7,8 +7,9 @@ and permit direct invocation
 by the accounts in the regional `/account/agent` and `/account/beta` SSM
 parameters. The caller also needs `lambda:InvokeFunction` permission.
 
-The downloader uses the regional StackSet `duckdb.zip` Lambda layer, verifies
-list checksums, persists versions, honors Google's minimum wait durations,
+The functions use the regional StackSets Python 3.15 ARM64 `duckdb.zip` Lambda
+layer. The downloader verifies list checksums, persists versions, honors
+Google's minimum wait durations,
 and requests full lists again after checksum failures. It requests up to
 250,000 entries per update and persists progress in `working.duckdb`. Only
 snapshots with all five lists complete are published as `database.duckdb`.
@@ -80,9 +81,9 @@ confirmed threat details or attributes such as `CANARY` and `FRAME_ONLY`.
 ## Deployment
 
 Prerequisites: the `lukach` CDK bootstrap in all three regions, each regional
-`packages-<use1|use2|usw2>-lukach-io` bucket with the ARM64 Python 3.13
-`duckdb.zip`, regional agent and beta account parameters, and an available
-GitHub CodeConnections connection. Install `requirements.txt` and
+`packages-<use1|use2|usw2>-lukach-io` bucket with the ARM64 Python 3.15
+`python3.15/duckdb.zip`, regional agent and beta account parameters, and an
+available GitHub CodeConnections connection. Install `requirements.txt` and
 `requirements-dev.txt` and run `python -m pytest -q`.
 
 Deploy with the `gsb` AWS profile, substituting the existing connection ARN:

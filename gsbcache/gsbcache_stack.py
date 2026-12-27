@@ -28,8 +28,8 @@ def duckdb_layer(stack, abbreviation):
         stack,
         "DuckDB",
         description=f"DuckDB package deployment {datetime.now(UTC):%Y-%m-%d}",
-        code=lambda_.Code.from_bucket(bucket, "duckdb.zip"),
-        compatible_runtimes=[lambda_.Runtime.PYTHON_3_13],
+        code=lambda_.Code.from_bucket(bucket, "python3.15/duckdb.zip"),
+        compatible_runtimes=[lambda_.Runtime.PYTHON_3_15],
         compatible_architectures=[lambda_.Architecture.ARM_64],
     )
 
@@ -39,7 +39,7 @@ def function(stack, name, handler, abbreviation, **kwargs):
         stack,
         name,
         function_name=f"gsbcache-{name.lower()}",
-        runtime=lambda_.Runtime.PYTHON_3_13,
+        runtime=lambda_.Runtime.PYTHON_3_15,
         architecture=lambda_.Architecture.ARM_64,
         code=lambda_.Code.from_asset("lambda", exclude=["__pycache__", "*.pyc"]),
         handler=handler,
